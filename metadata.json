@@ -1,0 +1,5 @@
+{
+  "name": "StoryVerse",
+  "description": "An AI-powered book publishing platform with author subscriptions, book purchases, and Gemini-driven writing assistance.",
+  "requestFramePermissions": []
+}
