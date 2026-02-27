@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { Check, Loader2, Crown, Zap, Star } from 'lucide-react';
 import { motion } from 'motion/react';
@@ -14,6 +15,7 @@ export default function Pricing() {
   const [plans, setPlans] = useState([]);
   const [loading, setLoading] = useState(true);
   const [upgrading, setUpgrading] = useState(null);
+  const [searchParams] = useSearchParams();
 
   const user = (() => {
     try { return JSON.parse(localStorage.getItem('user')); } catch { return null; }
@@ -28,17 +30,24 @@ export default function Pricing() {
       .finally(() => setLoading(false));
   }, []);
 
-  const loadRazorpayScript = () => {
-    return new Promise((resolve) => {
-      if (document.getElementById('razorpay-script')) return resolve(true);
-      const script = document.createElement('script');
-      script.id = 'razorpay-script';
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
-      document.body.appendChild(script);
-    });
-  };
+  // Verify payment after Stripe redirect
+  useEffect(() => {
+    const verifyPayment = async () => {
+      const paymentStatus = searchParams.get('payment');
+      const planId = searchParams.get('plan');
+      const sessionId = sessionStorage.getItem('stripe_sub_session_id');
+      if (paymentStatus === 'success' && sessionId && planId) {
+        try {
+          await axios.post('/api/subscriptions/verify', { sessionId, planId });
+          const updated = { ...user, subscription: { ...user?.subscription, plan: planId, status: 'active' } };
+          localStorage.setItem('user', JSON.stringify(updated));
+          sessionStorage.removeItem('stripe_sub_session_id');
+          window.location.replace('/pricing');
+        } catch {}
+      }
+    };
+    verifyPayment();
+  }, [searchParams]);
 
   const handleUpgrade = async (planId) => {
     if (!user) {
@@ -51,45 +60,9 @@ export default function Pricing() {
     try {
       const { data } = await axios.post('/api/subscriptions/upgrade', { planId });
 
-      const loaded = await loadRazorpayScript();
-      if (!loaded) {
-        alert('Failed to load payment gateway. Please try again.');
-        setUpgrading(null);
-        return;
-      }
-
-      const { data: keyData } = await axios.get('/api/orders/razorpay-key');
-
-      const options = {
-        key: keyData.key,
-        amount: data.razorpayOrder.amount,
-        currency: data.razorpayOrder.currency,
-        name: 'StoryVerse',
-        description: `Upgrade to ${planId.charAt(0).toUpperCase() + planId.slice(1)} Plan`,
-        order_id: data.razorpayOrder.id,
-        handler: async (response) => {
-          try {
-            await axios.post('/api/subscriptions/verify', {
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              planId,
-            });
-            // Update localStorage with new plan
-            const updated = { ...user, subscription: { ...user.subscription, plan: planId, status: 'active' } };
-            localStorage.setItem('user', JSON.stringify(updated));
-            alert(`Successfully upgraded to ${planId.charAt(0).toUpperCase() + planId.slice(1)}! Refreshing...`);
-            window.location.reload();
-          } catch {
-            alert('Payment verification failed. Contact support.');
-          }
-        },
-        prefill: { name: user.name, email: user.email },
-        theme: { color: '#4f46e5' },
-      };
-
-      const rzp = new window.Razorpay(options);
-      rzp.on('payment.failed', () => alert('Payment failed. Please try again.'));
-      rzp.open();
+      // Redirect to Stripe Checkout
+      sessionStorage.setItem('stripe_sub_session_id', data.sessionId);
+      window.location.href = data.url;
     } catch (error) {
       alert(error.response?.data?.message || 'Failed to initiate upgrade.');
     } finally {

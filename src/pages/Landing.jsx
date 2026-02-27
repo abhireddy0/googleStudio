@@ -54,7 +54,7 @@ export default function Landing() {
         {[
           { icon: Sparkles, title: "AI Writing Assistant", desc: "Generate titles, descriptions, and get writing tips from Gemini AI." },
           { icon: Zap, title: "Instant Publishing", desc: "Upload PDFs and covers. Set your price and reach readers globally." },
-          { icon: ShieldCheck, title: "Secure Payments", desc: "Integrated Razorpay for safe transactions and automated author payouts." }
+          { icon: ShieldCheck, title: "Secure Payments", desc: "Integrated Stripe for safe transactions and automated author payouts." }
         ].map((feature, i) => (
           <motion.div
             key={i}

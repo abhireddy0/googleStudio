@@ -2,9 +2,15 @@ import express from 'express';
 import { protect } from '../middleware/auth.js';
 import { User } from '../models/User.js';
 import { Subscription } from '../models/Subscription.js';
-import Razorpay from 'razorpay';
+import Stripe from 'stripe';
 
 const router = express.Router();
+
+const getStripe = () => {
+  const secretKey = process.env.STRIPE_SECRET_KEY;
+  if (!secretKey) throw new Error('Stripe is not configured on the server.');
+  return new Stripe(secretKey);
+};
 
 const plans = {
   free: { name: 'Free', price: 0, features: ['3 books max', 'No analytics'] },
@@ -30,37 +36,51 @@ router.post('/upgrade', protect, async (req, res) => {
   }
 
   try {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keyId || !keySecret) {
-      return res.status(500).json({ message: 'Razorpay is not configured on the server.' });
-    }
+    const stripe = getStripe();
 
-    const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
+    const session = await stripe.checkout.sessions.create({
+      payment_method_types: ['card'],
+      line_items: [{
+        price_data: {
+          currency: 'usd',
+          product_data: {
+            name: `StoryVerse ${plans[planId].name} Plan`,
+            description: plans[planId].features.join(', '),
+          },
+          unit_amount: plans[planId].price * 100, // in cents
+        },
+        quantity: 1,
+      }],
+      mode: 'payment',
+      success_url: `${req.headers.origin || process.env.APP_URL}/pricing?payment=success&plan=${planId}`,
+      cancel_url: `${req.headers.origin || process.env.APP_URL}/pricing?payment=cancelled`,
+      metadata: {
+        userId: req.user._id.toString(),
+        planId,
+      },
+    });
 
-    // Price in INR (USD price * 80 approx conversion)
-    const amount = plans[planId].price * 100 * 80;
-    const options = {
-      amount,
-      currency: "INR",
-      receipt: `sub_${req.user._id}_${Date.now()}`
-    };
-
-    const razorpayOrder = await razorpay.orders.create(options);
-    res.json({ razorpayOrder, planId });
+    res.json({ sessionId: session.id, url: session.url, planId });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 });
 
 router.post('/verify', protect, async (req, res) => {
-  const { razorpay_order_id, razorpay_payment_id, planId } = req.body;
+  const { sessionId, planId } = req.body;
 
   if (!plans[planId] || planId === 'free') {
     return res.status(400).json({ message: 'Invalid plan' });
   }
 
   try {
+    const stripe = getStripe();
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+    if (session.payment_status !== 'paid') {
+      return res.status(400).json({ success: false, message: 'Payment not completed' });
+    }
+
     const now = new Date();
     const endDate = new Date(now);
     endDate.setMonth(endDate.getMonth() + 1); // 1 month subscription
@@ -84,7 +104,7 @@ router.post('/verify', protect, async (req, res) => {
       startDate: now,
       endDate,
       nextBillingDate: endDate,
-      paymentId: razorpay_payment_id
+      paymentId: session.payment_intent
     });
 
     res.json({ success: true, plan: planId });

@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { Star, ShoppingCart, Share2, CheckCircle, Loader2, Send, ExternalLink } from 'lucide-react';
 import { motion } from 'motion/react';
 
 export default function BookDetail() {
   const { id } = useParams();
+  const [searchParams] = useSearchParams();
   const [book, setBook] = useState(null);
   const [loading, setLoading] = useState(true);
   const [buyLoading, setBuyLoading] = useState(false);
@@ -54,17 +55,22 @@ export default function BookDetail() {
     fetchData();
   }, [id]);
 
-  const loadRazorpayScript = () => {
-    return new Promise((resolve) => {
-      if (document.getElementById('razorpay-script')) return resolve(true);
-      const script = document.createElement('script');
-      script.id = 'razorpay-script';
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
-      document.body.appendChild(script);
-    });
-  };
+  // Verify payment after Stripe redirect
+  useEffect(() => {
+    const verifyPayment = async () => {
+      const paymentStatus = searchParams.get('payment');
+      const sessionId = sessionStorage.getItem('stripe_session_id');
+      if (paymentStatus === 'success' && sessionId) {
+        try {
+          await axios.post('/api/orders/verify', { sessionId });
+          setHasPurchased(true);
+          setBook(prev => prev ? { ...prev, purchaseCount: (prev.purchaseCount || 0) + 1 } : prev);
+          sessionStorage.removeItem('stripe_session_id');
+        } catch {}
+      }
+    };
+    verifyPayment();
+  }, [searchParams]);
 
   const handleBuy = async () => {
     if (!user) {
@@ -91,49 +97,9 @@ export default function BookDetail() {
         return;
       }
 
-      // Load Razorpay checkout
-      const loaded = await loadRazorpayScript();
-      if (!loaded) {
-        alert('Failed to load payment gateway. Please try again.');
-        setBuyLoading(false);
-        return;
-      }
-
-      // Get Razorpay key from server
-      const { data: keyData } = await axios.get('/api/orders/razorpay-key');
-
-      const options = {
-        key: keyData.key,
-        amount: data.razorpayOrder.amount,
-        currency: data.razorpayOrder.currency,
-        name: 'StoryVerse',
-        description: `Purchase: ${book.title}`,
-        order_id: data.razorpayOrder.id,
-        handler: async (response) => {
-          try {
-            await axios.post('/api/orders/verify', {
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-            });
-            setHasPurchased(true);
-            setBook(prev => ({ ...prev, purchaseCount: (prev.purchaseCount || 0) + 1 }));
-            alert('Payment successful! Book added to your library.');
-          } catch {
-            alert('Payment verification failed. Contact support.');
-          }
-        },
-        prefill: {
-          name: user.name,
-          email: user.email,
-        },
-        theme: { color: '#4f46e5' },
-      };
-
-      const rzp = new window.Razorpay(options);
-      rzp.on('payment.failed', () => {
-        alert('Payment failed. Please try again.');
-      });
-      rzp.open();
+      // Redirect to Stripe Checkout
+      sessionStorage.setItem('stripe_session_id', data.sessionId);
+      window.location.href = data.url;
     } catch (error) {
       alert(error.response?.data?.message || 'Failed to initiate purchase. Please try again.');
     } finally {

@@ -2,15 +2,21 @@ import express from 'express';
 import { protect } from '../middleware/auth.js';
 import { Order } from '../models/Order.js';
 import { Book } from '../models/Book.js';
-import Razorpay from 'razorpay';
+import Stripe from 'stripe';
 
 const router = express.Router();
 
-// Expose Razorpay key_id to frontend (NOT the secret)
-router.get('/razorpay-key', protect, (req, res) => {
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  if (!keyId) return res.status(500).json({ message: 'Razorpay is not configured' });
-  res.json({ key: keyId });
+const getStripe = () => {
+  const secretKey = process.env.STRIPE_SECRET_KEY;
+  if (!secretKey) throw new Error('Stripe is not configured on the server.');
+  return new Stripe(secretKey);
+};
+
+// Expose Stripe publishable key to frontend
+router.get('/stripe-key', protect, (req, res) => {
+  const key = process.env.STRIPE_PUBLISHABLE_KEY;
+  if (!key) return res.status(500).json({ message: 'Stripe is not configured' });
+  res.json({ key });
 });
 
 router.post('/', protect, async (req, res) => {
@@ -38,23 +44,30 @@ router.post('/', protect, async (req, res) => {
       return res.json({ order, free: true });
     }
 
-    // Paid books need Razorpay
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keyId || !keySecret) {
-      return res.status(500).json({ message: 'Razorpay is not configured on the server. Contact admin.' });
-    }
+    // Paid books need Stripe
+    const stripe = getStripe();
 
-    const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
-
-    const amount = book.price * 100; // in paise
-    const options = {
-      amount,
-      currency: "INR",
-      receipt: `receipt_${Date.now()}`
-    };
-
-    const razorpayOrder = await razorpay.orders.create(options);
+    const session = await stripe.checkout.sessions.create({
+      payment_method_types: ['card'],
+      line_items: [{
+        price_data: {
+          currency: 'inr',
+          product_data: {
+            name: book.title,
+            description: book.description?.substring(0, 200) || 'Book purchase',
+          },
+          unit_amount: book.price * 100, // in paise
+        },
+        quantity: 1,
+      }],
+      mode: 'payment',
+      success_url: `${req.headers.origin || process.env.APP_URL}/books/${bookId}?payment=success`,
+      cancel_url: `${req.headers.origin || process.env.APP_URL}/books/${bookId}?payment=cancelled`,
+      metadata: {
+        bookId,
+        buyerId: req.user._id.toString(),
+      },
+    });
 
     const order = await Order.create({
       book: bookId,
@@ -63,10 +76,10 @@ router.post('/', protect, async (req, res) => {
       amountAfterCommission: book.price * 0.7,
       authorEarnings: book.price * 0.7,
       status: 'pending',
-      paymentId: razorpayOrder.id
+      paymentId: session.id
     });
 
-    res.json({ order, razorpayOrder });
+    res.json({ order, sessionId: session.id, url: session.url });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -82,20 +95,26 @@ router.get('/', protect, async (req, res) => {
 });
 
 router.post('/verify', protect, async (req, res) => {
-  const { razorpay_order_id, razorpay_payment_id } = req.body;
+  const { sessionId } = req.body;
   try {
-    const order = await Order.findOneAndUpdate(
-      { paymentId: razorpay_order_id },
-      { status: 'paid', paymentId: razorpay_payment_id },
-      { new: true }
-    );
+    const stripe = getStripe();
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
 
-    if (order) {
-      // Update book purchase count
-      await Book.findByIdAndUpdate(order.book, { $inc: { purchaseCount: 1 } });
+    if (session.payment_status === 'paid') {
+      const order = await Order.findOneAndUpdate(
+        { paymentId: sessionId },
+        { status: 'paid', paymentId: session.payment_intent },
+        { new: true }
+      );
+
+      if (order) {
+        await Book.findByIdAndUpdate(order.book, { $inc: { purchaseCount: 1 } });
+      }
+
+      res.json({ success: true, order });
+    } else {
+      res.status(400).json({ success: false, message: 'Payment not completed' });
     }
-
-    res.json({ success: true, order });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
